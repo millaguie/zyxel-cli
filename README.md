@@ -125,6 +125,35 @@ zyxel-cli wan
 
 Shows IP address, gateway, DNS servers, encapsulation, VLAN, PPP info, and IPv6.
 
+### LAN address and DHCP pool
+
+```bash
+# Show the LAN interfaces and their DHCP pool
+zyxel-cli lan
+
+# Show the change, apply nothing
+zyxel-cli lan set --lease-time 3600
+
+# Apply it
+zyxel-cli lan set --lease-time 3600 --yes
+```
+
+`lan set` also takes `--ip`, `--mask`, `--dhcp-min` and `--dhcp-max`. It refuses
+a pool outside the network or one that contains the router address. A new
+`--ip` cuts the connection before the router can answer, and it does not
+change the static leases, DNS entries, NAT rules or static routes.
+
+`lan alias` gives the router a second LAN address, so that two networks work at
+the same time while you renumber:
+
+```bash
+zyxel-cli lan alias                                             # show it
+zyxel-cli lan alias --ip 10.0.0.1 --mask 255.255.252.0 --yes    # set it
+zyxel-cli lan alias --off --yes                                 # remove it
+```
+
+DHCP keeps serving only the main network.
+
 ### WAN DNS servers
 
 The router answers the DNS queries of the LAN and forwards them to these

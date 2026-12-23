@@ -11,6 +11,7 @@ the flow documented by the ha-zyxel project:
 
 import argparse
 import base64
+import ipaddress
 import json
 import os
 import sys
@@ -337,6 +338,54 @@ class ZyxelRouter:
         iface["ip6DnsStatic"] = dns6 is not None
         iface["DNS6Server"] = dns6 or ""
         result = self._dal_put("wan", iface, timeout=60)
+        return result.get("result") == "ZCFG_SUCCESS"
+
+    # -- LAN ----------------------------------------------------------------
+    def get_lan_info(self):
+        return self._dal_get("lan").get("Object", [])
+
+    def set_lan(self, name, changes):
+        """Read the LAN interface, change some fields and PUT back what the web UI sends.
+
+        The router rejects the whole object: it does not accept the
+        IPv6_IdentifierType value that it returns itself.
+        A new IPAddress cuts the connection before the router can answer.
+        """
+        iface = next((i for i in self.get_lan_info() if i.get("Name") == name), None)
+        if not iface:
+            raise ZyxelError(f"LAN interface {name} not found")
+        unknown = set(changes) - set(iface)
+        if unknown:
+            raise ZyxelError(f"unknown LAN fields: {', '.join(sorted(unknown))}")
+        iface.update(changes)
+        fields = (
+            "EnableDHCP",
+            "Name",
+            "DHCPType",
+            "DHCP_MinAddress",
+            "DHCP_MaxAddress",
+            "IPAddress",
+            "SubnetMask",
+            "DHCP_LeaseTime",
+            "DNS_Type",
+        )
+        result = self._dal_put("lan", {f: iface[f] for f in fields}, timeout=60)
+        return result.get("result") == "ZCFG_SUCCESS"
+
+    def get_lan_aliases(self):
+        return self._dal_get("ipalias").get("Object", [])
+
+    def set_lan_alias(self, name, ip=None, mask=None):
+        """Give the router a second LAN address (ip=None turns it off)."""
+        alias = next(
+            (a for a in self.get_lan_aliases() if a.get("GroupName") == name), None
+        )
+        if not alias:
+            raise ZyxelError(f"LAN interface {name} not found")
+        alias["ipAlias_Enable"] = ip is not None
+        alias["ipAlias_IPAddress"] = ip or ""
+        alias["ipAlias_SubnetMask"] = mask or ""
+        result = self._dal_put("ipalias", alias, timeout=60)
         return result.get("result") == "ZCFG_SUCCESS"
 
     # -- ISP provisioning (PPPoE, SIP, GPON) --------------------------------
@@ -838,6 +887,120 @@ def cmd_wan_dispatch(router, args):
         cmd_wan(router, args)
 
 
+# -- lan --------------------------------------------------------------------
+LAN_FIELDS = {
+    "ip": "IPAddress",
+    "mask": "SubnetMask",
+    "dhcp_min": "DHCP_MinAddress",
+    "dhcp_max": "DHCP_MaxAddress",
+    "lease_time": "DHCP_LeaseTime",
+}
+
+
+def check_lan(iface):
+    """Return an error message if the addresses do not fit together, or None."""
+    try:
+        net = ipaddress.ip_interface(f"{iface['IPAddress']}/{iface['SubnetMask']}")
+        low = ipaddress.ip_address(iface["DHCP_MinAddress"])
+        high = ipaddress.ip_address(iface["DHCP_MaxAddress"])
+    except ValueError as e:
+        return str(e)
+    ends = (net.network.network_address, net.network.broadcast_address)
+    if low not in net.network or high not in net.network:
+        return f"DHCP pool {low}-{high} is outside {net.network}"
+    if low > high:
+        return "DHCP pool start is above its end"
+    if low in ends or high in ends or net.ip in ends:
+        return "network or broadcast address used as a host address"
+    if low <= net.ip <= high:
+        return "the router address is inside the DHCP pool"
+    return None
+
+
+def cmd_lan_alias(router, args):
+    alias = next(
+        (a for a in router.get_lan_aliases() if a.get("GroupName") == args.interface),
+        None,
+    )
+    if not alias:
+        print(f"LAN interface {args.interface} not found", file=sys.stderr)
+        sys.exit(1)
+    now = "off"
+    if alias.get("ipAlias_Enable"):
+        now = f"{alias['ipAlias_IPAddress']} {alias['ipAlias_SubnetMask']}"
+    if not args.off and not args.ip:
+        print(f"Second address: {now}")
+        return
+    if args.ip:
+        try:
+            new_net = ipaddress.ip_interface(f"{args.ip}/{args.mask}").network
+        except ValueError as e:
+            print(f"Refusing to apply: {e}", file=sys.stderr)
+            sys.exit(1)
+        for i in router.get_lan_info():
+            old = ipaddress.ip_interface(f"{i['IPAddress']}/{i['SubnetMask']}").network
+            if old.overlaps(new_net):
+                print(f"Refusing to apply: {new_net} overlaps {old}", file=sys.stderr)
+                sys.exit(1)
+    print(f"Second address: {now} -> {f'{args.ip} {args.mask}' if args.ip else 'off'}")
+    if not args.yes:
+        sys.stdout.flush()
+        print("Run again with --yes to apply.", file=sys.stderr)
+        sys.exit(2)
+    if router.set_lan_alias(args.interface, args.ip, args.mask if args.ip else None):
+        print("Applied.")
+    else:
+        print("Failed to apply the second LAN address.", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_lan(router, args):
+    if args.lan_command == "alias":
+        cmd_lan_alias(router, args)
+        return
+    ifaces = router.get_lan_info()
+    if args.lan_command != "set":
+        for i in ifaces:
+            print(i.get("Name", "?"))
+            for field in LAN_FIELDS.values():
+                print(f"  {field + ':':<18}{i.get(field, '')}")
+        return
+
+    iface = next((i for i in ifaces if i.get("Name") == args.interface), None)
+    if not iface:
+        print(f"LAN interface {args.interface} not found", file=sys.stderr)
+        sys.exit(1)
+    changes = {
+        field: getattr(args, arg)
+        for arg, field in LAN_FIELDS.items()
+        if getattr(args, arg) is not None and getattr(args, arg) != iface.get(field)
+    }
+    if not changes:
+        print("Nothing to change.")
+        return
+    error = check_lan({**iface, **changes})
+    if error:
+        print(f"Refusing to apply: {error}", file=sys.stderr)
+        sys.exit(1)
+    for field, new in changes.items():
+        print(f"{field + ':':<18}{iface.get(field, '')} -> {new}")
+
+    if not args.yes:
+        sys.stdout.flush()
+        print(
+            "\nThe router re-applies the LAN and may drop every client for a while. "
+            "Run again with --yes to apply.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if router.set_lan(args.interface, changes):
+        print("Applied.")
+    else:
+        print("Failed to apply LAN settings.", file=sys.stderr)
+        sys.exit(1)
+
+
 # -- pppoe / sip / gpon -----------------------------------------------------
 # What you need to replace the ISP router with your own one.
 
@@ -1108,6 +1271,25 @@ def build_parser():
     route_del.add_argument("--index", type=int, help="Delete by index number")
 
     # wan
+    lan_parser = sub.add_parser("lan", help="Show or change the LAN and its DHCP pool")
+    lan_sub = lan_parser.add_subparsers(dest="lan_command")
+    lan_alias = lan_sub.add_parser("alias", help="Show or set a second LAN address")
+    lan_alias.add_argument("--interface", default="Default", help="LAN interface name")
+    alias_action = lan_alias.add_mutually_exclusive_group()
+    alias_action.add_argument("--ip", help="Second router address")
+    alias_action.add_argument("--off", action="store_true", help="Remove it")
+    lan_alias.add_argument("--mask", default="255.255.255.0", help="Its subnet mask")
+    lan_alias.add_argument("--yes", action="store_true", help="Apply the change")
+
+    lan_set = lan_sub.add_parser("set", help="Change LAN address, mask or DHCP pool")
+    lan_set.add_argument("--interface", default="Default", help="LAN interface name")
+    lan_set.add_argument("--ip", help="Router LAN address")
+    lan_set.add_argument("--mask", help="Subnet mask, e.g. 255.255.255.0")
+    lan_set.add_argument("--dhcp-min", help="First address of the DHCP pool")
+    lan_set.add_argument("--dhcp-max", help="Last address of the DHCP pool")
+    lan_set.add_argument("--lease-time", type=int, help="DHCP lease time in seconds")
+    lan_set.add_argument("--yes", action="store_true", help="Apply the change")
+
     wan_parser = sub.add_parser("wan", help="Show WAN / public IP info, set WAN DNS")
     wan_sub = wan_parser.add_subparsers(dest="wan_command")
     wan_dns = wan_sub.add_parser(
@@ -1206,6 +1388,7 @@ def main():
         "dhcp": cmd_dhcp,
         "nat": cmd_nat,
         "route": cmd_route,
+        "lan": cmd_lan,
         "wan": cmd_wan_dispatch,
         "wifi": cmd_wifi,
         "pppoe": cmd_pppoe,
